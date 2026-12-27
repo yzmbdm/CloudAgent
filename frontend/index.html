@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudAgent 智能客服助手 · 多 Agent 协同服务平台</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">CA</div>
+        <div class="brand-text">
+          <div class="brand-title">CloudAgent <span class="brand-sub">智能客服助手</span></div>
+          <div class="brand-tag">Multi-Agent · Billing · Recommend · FinOps</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="status-chip"><span class="dot" :class="health.llm && health.llm.enabled ? 'online' : 'local'"></span>{{ health.llm && health.llm.enabled ? 'LLM 已接入' : '本地确定性引擎' }}</div>
+        <div class="status-chip">语义缓存 L1/L2 · 阈值 {{ health.cache ? health.cache.threshold : '-' }}</div>
+        <div class="user-switch">
+          <button v-for="u in users" :key="u.user_id" class="user-pill" :class="{active: currentUser && currentUser.user_id === u.user_id}" @click="switchUser(u)">
+            <span class="avatar" :style="{background: u.color}">{{ u.name.slice(0, 1) }}</span>
+            <span class="u-meta"><span class="u-name">{{ u.name }}</span><span class="u-role">{{ u.user_id }} · {{ u.role }}</span></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <button class="new-chat" @click="newSession">+ 新建会话</button>
+        <div class="side-section-title">快捷提问</div>
+        <div class="quick-list">
+          <button class="quick-item" v-for="qp in quickPrompts" :key="qp.tag + qp.text" @click="send(qp.text)" :disabled="loading">
+            <span class="quick-tag">{{ qp.tag }}</span>
+            <span class="quick-text">{{ qp.text }}</span>
+          </button>
+        </div>
+        <div class="side-section-title">当前登录身份</div>
+        <div class="side-note" v-if="currentUser">
+          <strong>{{ currentUser.name }}</strong>（{{ currentUser.user_id }} · {{ currentUser.role }}）<br>
+          订单、账单等工具在服务端绑定该身份；切换用户可验证数据隔离与越权拦截。
+        </div>
+      </aside>
+
+      <section class="chat-panel">
+        <div class="chat-scroll" id="chat-scroll">
+          <div v-if="!messages.length" class="welcome">
+            <div class="welcome-kicker">MULTI-AGENT CUSTOMER SERVICE PLATFORM</div>
+            <h1>一个请求，多个 Agent 协同完成</h1>
+            <p class="welcome-desc">Orchestrator 负责意图路由；ProductAgent 做向量 + 图谱混合检索；RecommendAgent 结合长期记忆推荐；BillingAgent / FinOpsAgent 通过 MCP 工具在身份绑定下查询订单与账单。简单标准问走语义缓存短路，首字响应目标 80ms。</p>
+            <div class="feature-grid">
+              <div class="feature-card"><span class="f-idx">01</span><h3>L1/L2 语义缓存</h3><p>高频标准问在网关层短路，同义改写也能命中，跳过检索与模型推理。</p></div>
+              <div class="feature-card"><span class="f-idx">02</span><h3>Hybrid RAG</h3><p>长文本向量召回与图谱精确规格并行，RRF 融合去重，回答带来源。</p></div>
+              <div class="feature-card"><span class="f-idx">03</span><h3>MCP 工具 + 身份绑定</h3><p>工具只认会话注入的 user_id，跨用户订单请求被拦截且不泄露信息。</p></div>
+              <div class="feature-card"><span class="f-idx">04</span><h3>分层记忆</h3><p>短期滑动窗口 + 长期偏好向量记忆，跨会话注入路由与推荐。</p></div>
+            </div>
+          </div>
+
+          <div v-for="m in messages" :key="m.id" class="msg" :class="m.role">
+            <template v-if="m.role === 'user'">
+              <div class="bubble user-bubble">{{ m.content }}</div>
+            </template>
+            <template v-else>
+              <div class="assistant-block">
+                <div class="assistant-head">
+                  <span class="ai-badge">CA</span>
+                  <span class="ai-name">CloudAgent</span>
+                  <span v-if="m.meta && m.meta.cache_hit" class="tag cache">缓存命中 {{ m.meta.cache_layer }}</span>
+                  <span v-for="r in (m.meta.route || [])" :key="r" class="tag route">{{ routeLabel(r) }}</span>
+                  <span v-if="m.meta && m.meta.first_token_ms != null" class="tag muted">首字 {{ fmtMs(m.meta.first_token_ms) }}</span>
+                  <span v-if="m.meta && m.meta.latency_ms != null" class="tag muted">总耗时 {{ fmtMs(m.meta.latency_ms) }}</span>
+                </div>
+
+                <div class="timeline" v-if="m.stages.length">
+                  <div class="tl-item" v-for="(s, i) in m.stages" :key="i">
+                    <div class="tl-rail"><span class="tl-dot" :class="{cached: s.cached}"></span><span class="tl-line" v-if="i < m.stages.length - 1"></span></div>
+                    <div class="tl-body">
+                      <div class="tl-top">
+                        <span class="tl-title">{{ s.title }}</span>
+                        <span class="tl-agent">{{ s.agent }}</span>
+                        <span class="tl-ms" v-if="s.latency_ms != null">{{ fmtMs(s.latency_ms) }}</span>
+                      </div>
+                      <div class="tl-detail">{{ s.detail }}</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="bubble ai-bubble" :class="{streaming: m.streaming}">{{ m.content || (m.streaming ? '正在处理…' : '') }}<span v-if="m.streaming" class="cursor"></span></div>
+
+                <div class="sources" v-if="m.sources && m.sources.length">
+                  <div class="sources-title">参考来源</div>
+                  <div class="source-list">
+                    <div class="source-card" v-for="(s, i) in m.sources" :key="s.id || i">
+                      <span class="source-idx">{{ i + 1 }}</span>
+                      <div class="source-body">
+                        <div class="source-title">{{ s.title }}</div>
+                        <div class="source-meta"><span class="kind" :class="s.kind">{{ kindLabel(s.kind) }}</span><span v-if="s.score != null">score {{ fmtScore(s.score) }}</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="msg-error" v-if="m.error">{{ m.error }}</div>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <div class="composer">
+          <textarea v-model="input" rows="2" placeholder="描述你的问题，例如：结合账单帮我推荐更划算的方案…（Enter 发送，Shift+Enter 换行）" @keydown.enter.exact.prevent="send()" :disabled="loading"></textarea>
+          <button class="send-btn" @click="send()" :disabled="loading || !input.trim()">{{ loading ? '处理中' : '发送' }}</button>
+        </div>
+      </section>
+
+      <aside class="inspector">
+        <div class="tabs">
+          <button :class="{active: rightTab === 'timeline'}" @click="rightTab = 'timeline'">链路追踪</button>
+          <button :class="{active: rightTab === 'memory'}" @click="rightTab = 'memory'">记忆</button>
+          <button :class="{active: rightTab === 'traces'}" @click="rightTab = 'traces'">历史请求</button>
+        </div>
+        <div class="tab-body">
+          <template v-if="rightTab === 'timeline'">
+            <div v-if="latestAssistant" class="inspector-block">
+              <div class="inspector-title">当前响应</div>
+              <div class="kv"><span>request_id</span><code>{{ latestAssistant.meta.request_id || '-' }}</code></div>
+              <div class="kv"><span>路由</span><span>{{ (latestAssistant.meta.route || []).join(' → ') || '-' }}</span></div>
+              <div class="kv"><span>Agents</span><span>{{ (latestAssistant.meta.agents || []).join(', ') || '-' }}</span></div>
+              <div class="kv"><span>缓存</span><span>{{ latestAssistant.meta.cache_hit ? ('命中 ' + latestAssistant.meta.cache_layer) : '未命中' }}</span></div>
+              <div class="kv"><span>首字耗时</span><span>{{ fmtMs(latestAssistant.meta.first_token_ms) }}</span></div>
+              <div class="kv"><span>tokens 估算</span><span>{{ latestAssistant.meta.tokens_estimate != null ? latestAssistant.meta.tokens_estimate : '-' }}</span></div>
+              <div class="kv" v-if="latestAssistant.meta.tokens_saved_estimate"><span>节省 tokens</span><span>{{ latestAssistant.meta.tokens_saved_estimate }}</span></div>
+            </div>
+            <div class="inspector-block" v-if="latestAssistant && latestAssistant.stages.length">
+              <div class="inspector-title">阶段事件（SSE）</div>
+              <div class="stage-row" v-for="(s, i) in latestAssistant.stages" :key="i">
+                <div class="stage-head"><span class="stage-node">{{ s.node }}</span><span class="stage-ms">{{ s.latency_ms != null ? fmtMs(s.latency_ms) : 'cached' }}</span></div>
+                <div class="stage-title">{{ s.title }}</div>
+                <div class="stage-detail">{{ s.detail }}</div>
+              </div>
+            </div>
+            <div class="empty-hint" v-if="!latestAssistant">发送一条消息后，这里会展示本次请求的节点级耗时、路由与缓存信息。</div>
+          </template>
+
+          <template v-if="rightTab === 'memory'">
+            <div class="inspector-block">
+              <div class="inspector-title">长期偏好（跨会话）</div>
+              <div class="mem-item" v-for="(f, i) in memory.long_term" :key="i">
+                <span class="mem-key">{{ f.key }}</span><span class="mem-val">{{ f.value }}</span>
+              </div>
+              <div class="empty-hint" v-if="!memory.long_term || !memory.long_term.length">暂无长期偏好。可以试试说「记住我喜欢用 Python 编程」。</div>
+            </div>
+            <div class="inspector-block">
+              <div class="inspector-title">短期滑动窗口（session: {{ sessionId }}）</div>
+              <div class="mem-turn" v-for="(t, i) in memory.short_term" :key="i">
+                <span class="mem-role" :class="t.role">{{ t.role === 'user' ? '用户' : '助手' }}</span>
+                <span class="mem-text">{{ t.content }}</span>
+              </div>
+              <div class="empty-hint" v-if="!memory.short_term || !memory.short_term.length">当前会话还没有历史轮次。</div>
+            </div>
+          </template>
+
+          <template v-if="rightTab === 'traces'">
+            <div class="trace-card" v-for="t in traces" :key="t.request_id">
+              <div class="trace-top"><code>{{ t.request_id }}</code><span class="trace-ms">{{ fmtMs(t.latency_ms) }}</span></div>
+              <div class="trace-query">{{ t.query }}</div>
+              <div class="trace-tags">
+                <span class="tag route" v-for="r in (t.route || [])" :key="r">{{ routeLabel(r) }}</span>
+                <span class="tag cache" v-if="t.cache_hit">缓存 {{ t.cache_layer }}</span>
+                <span class="tag warn" v-if="t.blocked">安全拦截</span>
+                <span class="tag warn" v-if="t.flags && t.flags.indexOf('order_access_denied') >= 0">越权拦截</span>
+              </div>
+              <div class="trace-meta">{{ (t.agents || []).join(' · ') || '-' }} · 阶段 {{ (t.stages || []).length }} · 来源 {{ (t.sources || []).length }}</div>
+            </div>
+            <div class="empty-hint" v-if="!traces.length">暂无历史请求。</div>
+          </template>
+        </div>
+      </aside>
+    </main>
+  </div>
+</div>
+<script src="/assets/vendor/vue.global.prod.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>
